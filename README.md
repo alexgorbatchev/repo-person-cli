@@ -23,7 +23,7 @@
 - A forced termination, including an agent timeout, leaves `incomplete.json` and blocks further runs and publication, including `retry`. The block appears in status and cycle logs. Stop any surviving agent, review its recorded baseline, changes, and logs, then remove the marker to resume.
 - An unvalidated agent commit writes `blocked-head` and is withheld from subsequent publication. Review `LOG.md`, resolve the commit, and remove that marker only after verifying the result.
 - State defaults to `$XDG_STATE_HOME/repo-person` or `~/.local/state/repo-person`, under a hash of the checkout path. `status` prints the exact directory. Each `runs/<id>/` contains `events.jsonl`, `stderr.log`, `result.json` when produced, and `outcome.json`. Old run directories expire after fourteen days, except the latest unresolved agent report. The latest cycle has `latest.log` and `latest.json`.
-- Git reads have a thirty-second timeout; fetch, push, and mutating operations have five minutes, bounded by their phase budget. Cancellation terminates process groups, escalating after one second. Git failures include stderr.
+- Git reads have a thirty-second timeout; fetch, push, and mutating operations have five minutes, bounded by their phase budget. Cancellation terminates process groups, escalating after one second, and processes a command leaves running in its group are killed when it returns. Git failures include stderr.
 - Codex must pass a startup version check before an attempt is recorded. Missing executables, startup exit codes 126/127, and parent interruption do not impose a failure cooldown.
 - Cycle output identifies each repository. A successful cycle clears resolved failure logs while retaining unresolved agent reports.
 - The same failed diff waits twenty-four hours before another agent attempt. Changed content or metadata resets that cooldown. `retry` bypasses the cooldown while retaining the quiet window.
@@ -32,7 +32,15 @@
 
 # Installation
 
-Release artifacts are not published yet. The release configuration produces versioned Linux and macOS archives for amd64 and arm64, with checksums, under [GitHub Releases](https://github.com/alexgorbatchev/repo-person-cli/releases).
+Release artifacts are not published yet. The release workflow produces Linux and macOS archives for amd64 and arm64, named `repo-person_<version>_<os>_<arch>.tar.gz` and `repo-person_<os>_<arch>.tar.gz`, with `checksums.txt`, under [GitHub Releases](https://github.com/alexgorbatchev/repo-person-cli/releases).
+
+From a checkout, with [Rust](https://rust-lang.org/tools/install/) and [just](https://just.systems/):
+
+```sh
+just install
+```
+
+The tool is written in Rust. The last Go revision is on the `go-legacy` branch; both read the same configuration, state, and locks.
 
 # Setup
 
@@ -111,7 +119,7 @@ timeout = "10m"
 
 `after_sync` runs once between initial sync and sweep, even when nothing was fetched, with a ten-minute timeout. Configured checks supplement the repository's required checks in the agent prompt. A custom scanner receives repository path, base revision, and head revision after its configured arguments. Without one, the runner invokes native `gitleaks git --redact` over the outgoing range. Configure your shared scanner when policy also covers commit messages or destination-specific rules.
 
-`disable` removes a checkout from the machine registry; it preserves config and logs and does not prevent an explicit `run`. `retry` runs this repository again without waiting for an existing failure cooldown. `fingerprint` supports the agent's preflight observation. `skill` prints the agent usage-skill installation command and URL.
+`disable` removes a checkout from the machine registry; it preserves config and logs and does not prevent an explicit `run`. `retry` runs this repository again without waiting for an existing failure cooldown. `fingerprint` supports the agent's preflight observation. `skill` prints the agent usage-skill installation command and URL; `skill install <dir>` downloads the skill into a directory. `completion <shell>` prints a completion script for Bash, Zsh, fish, or PowerShell.
 
 # Name Rationale
 
