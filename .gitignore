@@ -1,23 +1,15 @@
-# Binaries
-bin/
-/repo-person
-/repo-person-cli
-*.exe
-*.exe~
-*.dll
-*.so
-*.dylib
-
-# Directories and temporary files
-.tmp/
-.codegraph/
-.cache/
-.pi-subagents/
-dist/
-build/
-coverage.out
-
-# OS / Editor files
+/target/
+/bin/
+/dist/
+/package/
+/.tmp/
+/.cache/
+/.state/
+/.workspaces/
+/.codegraph/
+/.pi-subagents/
+*.sqlite-wal
+*.sqlite-shm
 .DS_Store
 *.swp
 *.swo
