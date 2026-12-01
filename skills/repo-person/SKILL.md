@@ -4,7 +4,7 @@ description: "Use when operating the repo-person CLI."
 author: "Alex Gorbatchev"
 metadata:
   created_on: 2026-10-29 12:51
-  last_modified: 2026-11-22 14:18
+  last_modified: 2026-11-30 17:30
   status: current
 ---
 
@@ -24,7 +24,8 @@ Operational commands use the arguments and options documented below.
 Invoke without a subcommand to print root help. All commands accept
 `--help` / `-h`; the root also accepts `--version` / `-v`.
 Agent help starts with an alert to read this skill. Root and operational
-commands accept no positional arguments. Maintenance requires Git remote credentials and Codex authentication. Metadata commands work offline.
+commands accept no positional arguments. Boolean flags also accept `--flag=true` and
+`--flag=false`; repeated flags use the last value. Maintenance requires Git remote credentials and Codex authentication. Metadata commands work offline.
 
 | Flag | Short | Type | Default | Behavior |
 | --- | --- | --- | --- | --- |
@@ -35,6 +36,10 @@ commands accept no positional arguments. Maintenance requires Git remote credent
 ## `repo-person skill`
 
 Print the Skills CLI install command and skill URL, identically in both modes. Accept no positional arguments. No network or repository access. Output-write failures return an error.
+
+## `repo-person skill install <dir>`
+
+Download the skill with Git into `<dir>/repo-person` and print `installed: <path>` in both modes. `<dir>` is required; missing parent directories are created. Fail if `<dir>/repo-person` already exists.
 
 ## `repo-person init`
 
@@ -75,7 +80,7 @@ Print the content/metadata fingerprint of pending changes, or an empty line for 
 ## `repo-person help [command]`
 
 Print root help with no argument, or supply a space-separated command path,
-such as `repo-person help status`. Accept no command-specific flags.
+such as `repo-person help status`. Unknown paths print the closest command above them. Accept no command-specific flags.
 
 ## `repo-person completion`
 

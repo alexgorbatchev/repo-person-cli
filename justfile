@@ -6,50 +6,55 @@ default:
 
 # Prepare development dependencies
 setup:
-    go mod download
+    rustup component add clippy rustfmt llvm-tools-preview
+    command -v cargo-llvm-cov >/dev/null || cargo install --locked cargo-llvm-cov
+    cargo fetch --locked
 
 # Run CLI in human mode (default)
 run *args:
-    go run ./cmd/repo-person {{ args }}
+    cargo run --locked -- {{ args }}
 
 # Run CLI in agent-facing mode
 run-ai *args:
-    AGENT=1 go run ./cmd/repo-person {{ args }}
+    AGENT=1 cargo run --locked -- {{ args }}
 
 # Run test suite
-test:
-    go test -race -cover ./...
+test *args:
+    cargo test --locked --all-targets {{ args }}
 
 # Build binary into bin/
 build:
+    cargo build --release --locked
     mkdir -p bin
-    go build -o bin/repo-person ./cmd/repo-person
+    cp "${CARGO_TARGET_DIR:-target}/release/repo-person" bin/
 
-# Install binary to GOPATH bin directory
+# Install binary to Cargo's bin directory
 install:
-    go install ./cmd/repo-person
+    cargo install --locked --path .
 
-# Run static analysis and vet
+# Run strict Clippy
 lint:
-    go vet ./...
+    cargo clippy --locked --all-targets -- -D warnings
 
 # Alias for lint
 vet: lint
 
-# Format Go code
+# Format source code
 fmt:
-    go fmt ./...
+    cargo fmt
 
-# Run static analysis and test suite in sequence
-check:
-    go mod tidy -diff
-    go vet ./...
-    just coverage
+# Fail on unformatted files without rewriting them
+fmt-check:
+    cargo fmt -- --check
 
-# Run race tests and enforce statement coverage with disposable per-run storage
+# Run tests and enforce line and function coverage
 coverage:
-    bash scripts/check-coverage.sh
+    cargo llvm-cov --locked --all-targets --fail-under-lines 90 --fail-under-functions 90
 
-# Clean build and coverage outputs
+# Run formatting, lints, tests and the coverage gate
+check: fmt-check lint coverage
+
+# Clean build outputs
 clean:
-    rm -rf bin coverage.out dist
+    rm -rf bin dist
+    cargo clean
