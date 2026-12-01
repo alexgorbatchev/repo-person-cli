@@ -3,22 +3,36 @@ use crate::{Error, Result};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, at, bounded, never};
 use std::{
     ffi::{OsStr, OsString},
-    path::PathBuf,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
-/// Environment variables, captured once so that lookups and children agree.
+/// Environment variables and the executable's own path, captured once so that lookups
+/// and children agree, and so that replacing the executable changes neither.
 #[derive(Clone, Debug, Default)]
-pub struct Environment(Vec<(OsString, OsString)>);
+pub struct Environment {
+    variables: Vec<(OsString, OsString)>,
+    executable: Option<PathBuf>,
+}
 
 impl Environment {
     pub fn inherited() -> Self {
-        Self(std::env::vars_os().collect())
+        Self {
+            variables: std::env::vars_os().collect(),
+            executable: std::env::current_exe().ok().map(without_deleted),
+        }
+    }
+
+    /// Where the running executable was started from.
+    pub fn executable(&self) -> Result<&Path> {
+        let path = self.executable.as_deref();
+        path.ok_or_else(|| Error::message("cannot find the running executable"))
     }
 
     pub fn get(&self, name: &str) -> Option<&OsStr> {
-        let (_, value) = self.0.iter().find(|(key, _)| key == name)?;
+        let (_, value) = self.variables.iter().find(|(key, _)| key == name)?;
         Some(value)
     }
 
@@ -28,16 +42,16 @@ impl Environment {
     }
 
     pub fn set(&mut self, name: &str, value: impl Into<OsString>) {
-        self.0.retain(|(key, _)| key != name);
-        self.0.push((name.into(), value.into()));
+        self.variables.retain(|(key, _)| key != name);
+        self.variables.push((name.into(), value.into()));
     }
 
     pub fn remove(&mut self, name: &str) {
-        self.0.retain(|(key, _)| key != name);
+        self.variables.retain(|(key, _)| key != name);
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &(OsString, OsString)> {
-        self.0.iter()
+        self.variables.iter()
     }
 
     /// `$XDG_STATE_HOME/repo-person`, or the same directory under `~/.local/state`.
@@ -53,6 +67,14 @@ impl Environment {
             .non_empty("HOME")
             .ok_or_else(|| Error::message("$HOME is not defined"))?;
         Ok(PathBuf::from(home).join(".local/state/repo-person"))
+    }
+}
+
+/// Linux marks the path of an executable that was replaced while it runs.
+fn without_deleted(path: PathBuf) -> PathBuf {
+    match path.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+        Some(original) => PathBuf::from(OsStr::from_bytes(original)),
+        None => path,
     }
 }
 
@@ -165,6 +187,21 @@ mod tests {
         assert!(matches!(expired.check(), Err(Error::DeadlineExceeded)));
         let endless = Context::background(Environment::default()).with_timeout(Duration::MAX);
         assert!(endless.remaining().is_none() && endless.check().is_ok());
+    }
+
+    #[test]
+    fn a_replaced_executable_keeps_its_path() {
+        for (path, want) in [
+            ("/bin/tool (deleted)", "/bin/tool"),
+            ("/bin/tool", "/bin/tool"),
+        ] {
+            assert_eq!(without_deleted(path.into()), Path::new(want));
+        }
+        assert_eq!(
+            Environment::inherited().executable().unwrap(),
+            std::env::current_exe().unwrap()
+        );
+        assert!(Environment::default().executable().is_err());
     }
 
     #[test]

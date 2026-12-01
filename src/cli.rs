@@ -242,30 +242,102 @@ fn command_tree() -> Command {
     root.subcommand(completion).subcommand(help)
 }
 
-/// Turn `--flag=true` into `--flag` and drop `--flag=false`, for the boolean flags.
-fn normalize(args: &[OsString]) -> Vec<OsString> {
-    let mut normalized = Vec::with_capacity(args.len());
+/// Arguments whose boolean flags are either present or absent.
+struct Normalized {
+    /// The arguments with the last value of each boolean flag.
+    args: Vec<OsString>,
+    /// The same with the flags that were turned off still present, when there are any,
+    /// so that a flag the command does not have is noticed.
+    given: Option<Vec<OsString>>,
+}
+
+/// Resolve `--flag=true` and `--flag=false` for the boolean flags.
+fn normalize(args: &[OsString]) -> Normalized {
+    // Each argument, and whether it is a flag rather than a word or a value.
+    let mut kept: Vec<(OsString, bool)> = Vec::with_capacity(args.len());
+    let mut given = Vec::with_capacity(args.len());
+    let mut turned_off = false;
     let mut remaining = args.iter();
     while let Some(arg) = remaining.next() {
         if arg == "--" {
-            normalized.push(arg.clone());
+            kept.push((arg.clone(), false));
+            given.push(arg.clone());
             break;
         }
         let flag = arg.to_str().and_then(|arg| arg.split_once('='));
-        match flag {
-            Some((name, value)) if BOOLEANS.contains(&name) => match parse_boolean(value) {
-                Some(true) => normalized.push(name.into()),
-                Some(false) => {}
-                None => normalized.push(arg.clone()),
-            },
-            _ => normalized.push(arg.clone()),
+        let value = flag.filter(|(name, _)| BOOLEANS.contains(name));
+        match value.and_then(|(name, value)| Some((name, parse_boolean(value)?))) {
+            Some((name, true)) => {
+                kept.push((name.into(), true));
+                given.push(name.into());
+            }
+            Some((name, false)) => {
+                kept = kept
+                    .into_iter()
+                    .filter_map(|arg| without(arg, name))
+                    .collect();
+                turned_off = true;
+                if name != "--help" {
+                    given.push(name.into());
+                }
+            }
+            None => {
+                kept.push((arg.clone(), true));
+                given.push(arg.clone());
+            }
         }
-        if arg == "-C" || arg == "--repo" {
-            normalized.extend(remaining.next().cloned());
+        if takes_value(&arg.to_string_lossy())
+            && let Some(value) = remaining.next()
+        {
+            kept.push((value.clone(), false));
+            given.push(value.clone());
         }
     }
-    normalized.extend(remaining.cloned());
-    normalized
+    let mut args: Vec<_> = kept.into_iter().map(|(arg, _)| arg).collect();
+    args.extend(remaining.clone().cloned());
+    given.extend(remaining.cloned());
+    Normalized {
+        args,
+        given: turned_off.then_some(given),
+    }
+}
+
+/// Whether the next argument is this one's value, as after `-C`, `-hC` and `--repo`.
+fn takes_value(arg: &str) -> bool {
+    let grouped = arg
+        .strip_prefix('-')
+        .filter(|group| !group.starts_with('-'));
+    arg == "--repo"
+        || grouped.is_some_and(|group| {
+            group
+                .find('C')
+                .is_some_and(|start| start + 1 == group.len())
+        })
+}
+
+/// Take a boolean flag out of an earlier argument, which may group several short flags.
+fn without((arg, is_flag): (OsString, bool), name: &str) -> Option<(OsString, bool)> {
+    if !is_flag {
+        return Some((arg, is_flag));
+    }
+    if arg == name {
+        return None;
+    }
+    let short = match name {
+        "--help" => 'h',
+        "--version" => 'v',
+        _ => return Some((arg, is_flag)),
+    };
+    let group = arg.to_str().and_then(|arg| arg.strip_prefix('-'));
+    let Some(group) = group.filter(|group| !group.starts_with('-')) else {
+        return Some((arg, is_flag));
+    };
+    let (flags, value) = group.split_at(group.find('C').unwrap_or(group.len()));
+    if !flags.contains(short) {
+        return Some((arg, is_flag));
+    }
+    let rest = format!("{}{value}", flags.replace(short, ""));
+    (!rest.is_empty()).then(|| (format!("-{rest}").into(), is_flag))
 }
 
 fn parse(root: &mut Command, args: &[OsString]) -> std::result::Result<ArgMatches, clap::Error> {
@@ -282,7 +354,14 @@ fn dispatch(
     let options = options()?;
     let mut root =
         setup(command_tree(), mode, &options).map_err(|error| Error::message(error.to_string()))?;
-    let args = &normalize(args);
+    let Normalized { args, given } = normalize(args);
+    let args = &args;
+    if let Some(given) = given
+        && let Err(error) = parse(&mut root, &given)
+        && let Some(message) = flag_problem(&mut root, &error, &given)
+    {
+        return Err(Error::message(message));
+    }
     let matches = match parse(&mut root, args) {
         Ok(matches) => matches,
         Err(error) => {
@@ -400,7 +479,7 @@ fn command_path(root: &Command, args: &[OsString]) -> Vec<String> {
     while let Some(word) = words.next() {
         match word {
             "--" => break,
-            "-C" | "--repo" => {
+            _ if takes_value(word) => {
                 words.next();
             }
             _ if word.starts_with('-') && word.len() > 1 => {}

@@ -22,6 +22,7 @@ clap_complete = "4.6"
 cli-command-kit = { git = "https://github.com/alexgorbatchev/cli-command-kit-rust.git", rev = "e0c4b362ee18003dca18530b37f2dbcb5fc0069b" }
 crossbeam-channel = "0.5"
 getrandom = "0.4"
+nix = { version = "0.32", default-features = false, features = ["signal"] }
 path-clean = "1"
 regex-lite = "0.1"
 rustix = { version = "1.1", features = ["event", "fs", "process"] }

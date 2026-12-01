@@ -315,11 +315,13 @@ fn latest_change(metadata: &Metadata) -> SystemTime {
         .max(file_time(metadata.ctime(), metadata.ctime_nsec()))
 }
 
-fn nanoseconds(time: SystemTime) -> i128 {
-    match time.duration_since(SystemTime::UNIX_EPOCH) {
+/// Nanoseconds since the epoch, wrapping as the fingerprint always has.
+fn nanoseconds(time: SystemTime) -> i64 {
+    let nanoseconds = match time.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(elapsed) => elapsed.as_nanos().cast_signed(),
         Err(before) => -before.duration().as_nanos().cast_signed(),
-    }
+    };
+    nanoseconds as i64
 }
 
 /// Whether `ancestor` is reachable from `descendant`.
@@ -402,5 +404,16 @@ mod tests {
         let socket = directory.path().join("socket");
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         assert_eq!(mode(&fs::metadata(&socket).unwrap()) & 1 << 24, 1 << 24);
+    }
+
+    #[test]
+    fn file_times_wrap_like_earlier_fingerprints() {
+        // Nanoseconds since the epoch at the start of the year 10000, in 64 bits.
+        assert_eq!(
+            nanoseconds(file_time(253_402_300_800, 1)),
+            -4_852_116_231_933_722_623
+        );
+        nanoseconds(file_time(i64::MAX, 999_999_999));
+        nanoseconds(file_time(i64::MIN, 0));
     }
 }

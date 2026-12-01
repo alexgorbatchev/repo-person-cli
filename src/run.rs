@@ -91,8 +91,8 @@ fn locked_cycle(
         .err()
         .map_or_else(String::new, ToString::to_string);
     let summary = json!({
-        "started": state::rfc3339(started),
-        "finished": state::rfc3339(state::now()),
+        "started": state::rfc3339(started)?,
+        "finished": state::rfc3339(state::now())?,
         "success": result.is_ok(),
         "error": error,
     });

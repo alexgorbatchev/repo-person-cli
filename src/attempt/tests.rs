@@ -247,7 +247,9 @@ fn custom_prompts_replace_the_bundled_one() {
     let absolute = fixture.repo.join("custom.md");
     for path in ["custom.md", absolute.to_str().unwrap()] {
         config.agent.prompt = path.into();
-        let prompt = attempt(&config, state.clone()).prompt().unwrap();
+        let prompt = attempt(&config, state.clone())
+            .prompt(&fixture.context())
+            .unwrap();
         assert!(prompt.starts_with(b"custom instructions\n\nRunner context:\n"));
     }
 }

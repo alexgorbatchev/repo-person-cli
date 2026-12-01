@@ -1,6 +1,6 @@
 //! What earlier runs left behind: attempt state, readiness and expiring run directories.
 use crate::{Error, Result, duration::format_seconds, files, git::Changes};
-use chrono::{DateTime, FixedOffset, Local, SecondsFormat, TimeDelta};
+use chrono::{DateTime, Datelike, FixedOffset, Local, SecondsFormat, TimeDelta};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use std::{
     fs, io,
@@ -9,6 +9,9 @@ use std::{
 };
 
 const LOG_RETENTION: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// About the year 200000 in either direction: file systems store more than the calendar
+/// library can represent.
+const LATEST_SECONDS: i64 = 6_249_000_000_000;
 const ZERO_TIME: &str = "0001-01-01T00:00:00Z";
 const NANOSECONDS: i128 = 1_000_000_000;
 
@@ -83,7 +86,7 @@ impl State {
             let end = TimeDelta::from_std(windows.cooldown)
                 .ok()
                 .and_then(|cooldown| failed_at.checked_add_signed(cooldown))
-                .unwrap_or(DateTime::<chrono::Utc>::MAX_UTC.fixed_offset());
+                .unwrap_or_else(|| representable(LATEST_SECONDS, 0));
             return format!("waiting: failure cooldown until {}", display_time(end));
         }
         "ready".into()
@@ -100,7 +103,31 @@ pub fn now() -> DateTime<FixedOffset> {
 }
 
 pub fn from_system(time: SystemTime) -> DateTime<FixedOffset> {
-    DateTime::<Local>::from(time).fixed_offset()
+    let (seconds, nanoseconds) = match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(after) => (i128::from(after.as_secs()), after.subsec_nanos()),
+        Err(before) => {
+            let before = before.duration();
+            let nanoseconds = before.subsec_nanos();
+            let seconds = -i128::from(before.as_secs());
+            if nanoseconds == 0 {
+                (seconds, 0)
+            } else {
+                (seconds - 1, 1_000_000_000 - nanoseconds)
+            }
+        }
+    };
+    let latest = i128::from(LATEST_SECONDS);
+    let seconds = seconds.clamp(-latest, latest);
+    representable(
+        i64::try_from(seconds).unwrap_or(LATEST_SECONDS),
+        nanoseconds,
+    )
+}
+
+/// Local time for a moment within the limits that file times are held to.
+fn representable(seconds: i64, nanoseconds: u32) -> DateTime<FixedOffset> {
+    let time = DateTime::from_timestamp(seconds, nanoseconds).unwrap_or_default();
+    time.with_timezone(&Local).fixed_offset()
 }
 
 /// Local time to the minute.
@@ -147,13 +174,21 @@ where
 }
 
 /// RFC 3339 with the shortest exact fraction, the form earlier releases wrote.
-pub fn rfc3339(time: DateTime<FixedOffset>) -> String {
+///
+/// Years that the form cannot hold are refused, because a file that contained one could
+/// not be read again.
+pub fn rfc3339(time: DateTime<FixedOffset>) -> Result<String> {
+    if !(0..=9999).contains(&time.year()) {
+        return Err(Error::message(
+            "error calling MarshalJSON for type time.Time: Time.MarshalJSON: year outside of range [0,9999]",
+        ));
+    }
     let text = time.to_rfc3339_opts(SecondsFormat::Nanos, true);
     let (date, rest) = text.split_once('.').unwrap_or((&text, ""));
     let (fraction, offset) = rest.split_at(rest.len().min(9));
     let fraction = fraction.trim_end_matches('0');
     let point = if fraction.is_empty() { "" } else { "." };
-    format!("{date}{point}{fraction}{offset}")
+    Ok(format!("{date}{point}{fraction}{offset}"))
 }
 
 mod timestamp {
@@ -163,7 +198,8 @@ mod timestamp {
         time: &Timestamp,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_str(&time.map_or_else(|| ZERO_TIME.into(), rfc3339))
+        let text = time.map_or_else(|| Ok(ZERO_TIME.into()), rfc3339);
+        serializer.serialize_str(&text.map_err(serde::ser::Error::custom)?)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
@@ -332,7 +368,7 @@ mod tests {
         }
         assert!(load(directory.path()).is_err());
         assert_eq!(
-            rfc3339(at("2026-11-30T12:00:00+02:00")),
+            rfc3339(at("2026-11-30T12:00:00+02:00")).unwrap(),
             "2026-11-30T12:00:00+02:00"
         );
     }
@@ -380,5 +416,50 @@ mod tests {
         let file = directory.path().join("file");
         fs::write(&file, "x").unwrap();
         assert!(failure_log(&file, "id", "sha", "error", &details).is_err());
+    }
+
+    #[test]
+    fn extreme_file_times_neither_panic_nor_corrupt_the_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        files::write_json(&path, &State::default()).unwrap();
+        let before = fs::read(&path).unwrap();
+        let epoch = SystemTime::UNIX_EPOCH;
+        let seconds = Duration::from_secs;
+        for (time, storable) in [
+            (epoch + seconds(253_402_200_000), true),
+            (epoch + seconds(253_500_000_000), false),
+            (epoch + seconds(i64::MAX as u64), false),
+            (epoch - seconds(62_100_000_000), true),
+            (epoch - seconds(62_300_000_000), false),
+            (epoch - seconds(i64::MAX as u64), false),
+            (epoch - Duration::from_millis(1500), true),
+        ] {
+            let mut state = State::default();
+            let changes = Changes {
+                fingerprint: "x".into(),
+                modified: Some(from_system(time)),
+            };
+            state.observe(changes, WINDOWS, now(), false);
+            assert!(!state.readiness(WINDOWS, now(), false).is_empty());
+            state.failed_fingerprint = "x".into();
+            state.failed_at = state.since;
+            state.since = Some(from_system(epoch));
+            state.readiness(WINDOWS, at("0001-01-02T00:00:00Z"), false);
+            let written = files::write_json(&path, &state);
+            assert_eq!(written.is_ok(), storable, "{time:?}");
+            if storable {
+                load(&path).unwrap();
+                fs::write(&path, &before).unwrap();
+            } else {
+                assert_eq!(
+                    written.unwrap_err().to_string(),
+                    "json: error calling MarshalJSON for type time.Time: Time.MarshalJSON: year outside of range [0,9999]"
+                );
+            }
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+        let early = from_system(epoch - Duration::from_millis(1500));
+        assert_eq!(early, at("1969-12-31T23:59:58.5Z"));
     }
 }

@@ -211,6 +211,66 @@ fn registered_repositories_run_together_and_fail_apart() {
     assert!(text.lines().count() == 4 && text.lines().all(|line| line.starts_with(&prefix)));
 }
 
+/// Run through a Perl program that prepares the process before it becomes the tool.
+fn run_after(fixture: &Fixture, preparation: &str) -> Command {
+    let mut command = fixture.command("perl");
+    let program = format!("{preparation}; exec @ARGV or die");
+    command.args(["-MPOSIX", "-e", &program, env!("CARGO_BIN_EXE_repo-person")]);
+    command
+}
+
+#[test]
+fn an_inherited_ignored_child_signal_does_not_hide_exit_statuses() {
+    let fixture = Fixture::new();
+    fixture.codex(COMMIT_SCRIPT);
+    fs::write(fixture.repo.join("file"), "pending\n").unwrap();
+    let output = run_after(&fixture, "$SIG{CHLD} = 'IGNORE'")
+        .arg("run")
+        .output();
+    let output = output.unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fixture.published(), fixture.head());
+}
+
+#[test]
+fn inherited_blocked_signals_still_interrupt() {
+    let fixture = Fixture::new();
+    let started = fixture.base.join("started");
+    let script = format!("touch '{}' && sleep 300", started.display());
+    fixture.configure(&format!(
+        "sweep = false\nafter_sync = [\"sh\", \"-c\", {script:?}]"
+    ));
+    let block = "sigprocmask(SIG_BLOCK, POSIX::SigSet->new(SIGTERM, SIGINT, SIGHUP))";
+    let mut child = run_after(&fixture, block)
+        .arg("run")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("the command to start", || started.exists());
+    let interrupted = Instant::now();
+    signal(&child, "TERM");
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    assert!(interrupted.elapsed() < Duration::from_secs(60));
+}
+
+#[test]
+fn replacing_the_executable_keeps_the_agent_pointed_at_it() {
+    let fixture = Fixture::new();
+    let binary = fixture.base.join("installed");
+    fs::copy(env!("CARGO_BIN_EXE_repo-person"), &binary).unwrap();
+    let path = binary.to_str().unwrap();
+    let script = format!("cp '{path}' '{path}.new' && mv '{path}.new' '{path}'");
+    fixture.configure(&format!("after_sync = [\"sh\", \"-c\", {script:?}]"));
+    let prompt = fixture.base.join("prompt");
+    fixture.codex(&format!("cat > '{}'; exit 2", prompt.display()));
+    fs::write(fixture.repo.join("file"), "pending\n").unwrap();
+    let output = fixture.command(&binary).arg("run").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let prompt = fs::read_to_string(prompt).unwrap();
+    assert!(prompt.contains(&format!("\n    \"{path}\",\n")), "{prompt}");
+}
+
 #[test]
 fn a_closed_pipe_ends_the_command_quietly() {
     let fixture = Fixture::new();

@@ -13,8 +13,9 @@ use std::{
     io::{self, PipeReader, PipeWriter, Read, Write},
     os::unix::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
-    thread,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::Arc,
+    thread::{self, Builder, Scope},
     time::Duration,
 };
 
@@ -57,11 +58,11 @@ impl Outcome {
     }
 }
 
-impl Process<'_> {
+impl<'a> Process<'a> {
     /// Run to completion. Cancellation sends SIGTERM to the whole process group and
     /// SIGKILL a second later. The group is killed on every return, so background
     /// children never outlive the call.
-    pub fn run(&self, context: &Context, output: Output) -> Outcome {
+    pub fn run(&self, context: &Context, output: Output<'a>) -> Outcome {
         let path = match self.resolve(context) {
             Ok(path) => path,
             Err(error) => return Outcome::not_started(error),
@@ -76,32 +77,20 @@ impl Process<'_> {
             .env_clear()
             .envs(context.environment().iter().cloned())
             .envs(self.variables.iter().copied())
-            .process_group(0)
-            .stdin(if self.stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            });
+            .process_group(0);
         if let Some(directory) = self.directory {
             command.current_dir(directory).env("PWD", directory);
         }
-        let pumps = match attach(&mut command, output) {
-            Ok(pumps) => pumps,
+        let streams = match attach(&mut command, output, self.stdin) {
+            Ok(streams) => streams,
             Err(error) => return Outcome::not_started(Error::message(describe_io(&error))),
         };
-        let spawned = command.spawn();
-        // The command holds the write ends of the output pipes.
-        drop(command);
-        match spawned {
-            Ok(child) => supervise(context, child, pumps, self.stdin),
-            Err(error) => {
-                let program = Path::new(self.program).display();
-                Outcome::not_started(Error::message(format!(
-                    "fork/exec {program}: {}",
-                    describe_io(&error)
-                )))
-            }
-        }
+        let name = if self.program.as_bytes().contains(&b'/') {
+            Path::new(self.program)
+        } else {
+            &path
+        };
+        supervise(context, command, name, streams)
     }
 
     fn resolve(&self, context: &Context) -> Result<PathBuf> {
@@ -161,8 +150,20 @@ struct Pump<'a> {
     sink: Sink<'a>,
 }
 
-fn attach<'a>(command: &mut Command, output: Output<'a>) -> io::Result<Vec<Pump<'a>>> {
-    Ok(match output {
+/// What feeds and drains a child, and the pipe whose closing ends that work.
+struct Streams<'a> {
+    pumps: Vec<Pump<'a>>,
+    feed: Option<(PipeWriter, &'a [u8])>,
+    stop: PipeReader,
+    open: PipeWriter,
+}
+
+fn attach<'a>(
+    command: &mut Command,
+    output: Output<'a>,
+    input: Option<&'a [u8]>,
+) -> io::Result<Streams<'a>> {
+    let pumps = match output {
         Output::Separate(stdout, stderr) => {
             let (out, out_writer) = io::pipe()?;
             let (err, err_writer) = io::pipe()?;
@@ -187,6 +188,24 @@ fn attach<'a>(command: &mut Command, output: Output<'a>) -> io::Result<Vec<Pump<
             command.stdout(stdout).stderr(stderr);
             Vec::new()
         }
+    };
+    let feed = match input {
+        Some(data) => {
+            let (reader, writer) = io::pipe()?;
+            command.stdin(reader);
+            Some((writer, data))
+        }
+        None => {
+            command.stdin(Stdio::null());
+            None
+        }
+    };
+    let (stop, open) = io::pipe()?;
+    Ok(Streams {
+        pumps,
+        feed,
+        stop,
+        open,
     })
 }
 
@@ -210,7 +229,7 @@ impl Pump<'_> {
 }
 
 /// Feed the process. A process that stops reading early is not a failure.
-fn feed(mut writer: ChildStdin, mut data: &[u8], stop: &PipeReader) -> Result {
+fn feed(mut writer: PipeWriter, mut data: &[u8], stop: &PipeReader) -> Result {
     let failure = |error: io::Error| Error::message(describe_io(&error));
     let flags = fcntl_getfl(&writer).map_err(|error| failure(error.into()))?;
     fcntl_setfl(&writer, flags | OFlags::NONBLOCK).map_err(|error| failure(error.into()))?;
@@ -238,49 +257,55 @@ fn ready(stream: &impl std::os::fd::AsFd, flags: PollFlags, stop: &PipeReader) -
     }
 }
 
-fn supervise(
-    context: &Context,
-    mut child: Child,
-    pumps: Vec<Pump>,
-    input: Option<&[u8]>,
-) -> Outcome {
-    let pid = Pid::from_child(&child);
-    let stdin = child.stdin.take();
-    let (stop, open) = match io::pipe() {
-        Ok(pipe) => pipe,
-        Err(error) => {
-            let killed = signal_group(pid, Signal::KILL);
-            let status = child.wait().ok();
-            let failure = Some(Error::message(describe_io(&error)));
-            return Outcome {
-                status,
-                result: join([failure, killed.err()]),
-            };
+/// A started process group, killed and reaped even when its supervision panics.
+struct Group {
+    child: Child,
+    reaped: bool,
+}
+
+impl Group {
+    fn pid(&self) -> Pid {
+        Pid::from_child(&self.child)
+    }
+
+    /// Kill whatever is left of the group, then reap its leader.
+    fn finish(&mut self) -> (Result, io::Result<ExitStatus>) {
+        let killed = signal_group(self.pid(), Signal::KILL);
+        let waited = self.child.wait();
+        self.reaped = true;
+        (killed, waited)
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if !self.reaped {
+            // Nothing is left to report a failure to.
+            let _ = self.finish();
         }
+    }
+}
+
+/// Start a thread, or fail where the standard shorthand would panic.
+pub fn spawn_scoped<'scope, 'env>(
+    scope: &'scope Scope<'scope, 'env>,
+    work: impl FnOnce() + Send + 'scope,
+) -> Result {
+    let spawned = Builder::new().spawn_scoped(scope, work);
+    spawned
+        .map(drop)
+        .map_err(|error| Error::message(format!("cannot start thread: {}", describe_io(&error))))
+}
+
+fn supervise(context: &Context, command: Command, name: &Path, streams: Streams) -> Outcome {
+    let mut group = None;
+    let supervised =
+        thread::scope(|scope| start(scope, context, command, name, streams, &mut group));
+    let Some(mut group) = group else {
+        let failure = supervised.err();
+        return Outcome::not_started(failure.unwrap_or(Error::message("process did not start")));
     };
-    let (interruption, output) = thread::scope(|scope| {
-        let (exited, exit) = bounded(1);
-        // The leader stays unreaped until the group is dead, which keeps its process
-        // group ID from being reused.
-        scope.spawn(move || {
-            wait_unreaped(pid);
-            exited.send(())
-        });
-        let (finished, streams) = bounded(pumps.len() + 1);
-        let stop = &stop;
-        for pump in pumps {
-            let finished = finished.clone();
-            scope.spawn(move || finished.send(pump.run(stop)));
-        }
-        if let (Some(writer), Some(data)) = (stdin, input) {
-            let finished = finished.clone();
-            scope.spawn(move || finished.send(feed(writer, data, stop)));
-        }
-        drop(finished);
-        oversee(context, pid, &exit, &streams, open)
-    });
-    let killed = signal_group(pid, Signal::KILL);
-    let waited = child.wait();
+    let (killed, waited) = group.finish();
     let status = waited.as_ref().ok().copied();
     let failed = match waited {
         Ok(status) if status.success() => None,
@@ -288,11 +313,72 @@ fn supervise(
         Err(error) => Some(Error::message(format!("wait: {}", describe_io(&error)))),
     };
     // The process's own failure explains more than the interruption or its output.
-    let failure = failed.or(interruption).or(output);
+    let failure = match supervised {
+        Ok((interruption, output)) => failed.or(interruption).or(output),
+        Err(error) => failed.or(Some(error)),
+    };
     Outcome {
         status,
         result: join([failure, killed.err()]),
     }
+}
+
+/// Start the process once every thread that looks after it exists, and follow it. A
+/// failure to start either ends the threads by closing their channels and pipes.
+fn start<'scope, 'env: 'scope>(
+    scope: &'scope Scope<'scope, 'env>,
+    context: &Context,
+    mut command: Command,
+    name: &Path,
+    streams: Streams<'env>,
+    group: &mut Option<Group>,
+) -> Result<(Option<Error>, Option<Error>)> {
+    let Streams {
+        pumps,
+        feed: input,
+        stop,
+        open,
+    } = streams;
+    let stop = Arc::new(stop);
+    let (launched, launch) = bounded(1);
+    let (exited, exit) = bounded(1);
+    // The leader stays unreaped until the group is dead, which keeps its process group
+    // ID from being reused.
+    spawn_scoped(scope, move || {
+        if let Ok(pid) = launch.recv() {
+            wait_unreaped(pid);
+            // The receiver only goes away once nobody waits for the exit.
+            let _ = exited.send(());
+        }
+    })?;
+    let (finished, streams) = bounded(pumps.len() + 1);
+    for pump in pumps {
+        let (finished, stop) = (finished.clone(), stop.clone());
+        spawn_scoped(scope, move || {
+            let _ = finished.send(pump.run(&stop));
+        })?;
+    }
+    if let Some((writer, data)) = input {
+        let (finished, stop) = (finished.clone(), stop.clone());
+        spawn_scoped(scope, move || {
+            let _ = finished.send(feed(writer, data, &stop));
+        })?;
+    }
+    drop(finished);
+    let child = command.spawn().map_err(|error| {
+        let name = name.display();
+        Error::message(format!("fork/exec {name}: {}", describe_io(&error)))
+    })?;
+    let pid = group
+        .insert(Group {
+            child,
+            reaped: false,
+        })
+        .pid();
+    // The command holds the child's ends of the pipes.
+    drop(command);
+    let _ = launched.send(pid);
+    Ok(oversee(context, pid, &exit, &streams, open))
 }
 
 /// Follow the process until it exits and its streams end. Returns what interrupted it
@@ -603,5 +689,37 @@ mod tests {
             outcome.result.unwrap_err().to_string(),
             "write /dev/stdout: no space left on device"
         );
+    }
+
+    #[test]
+    fn a_panic_while_supervising_still_ends_the_group() {
+        struct Panicking(std::sync::mpsc::Sender<String>);
+        impl Write for Panicking {
+            fn write(&mut self, text: &[u8]) -> io::Result<usize> {
+                let text = String::from_utf8(text.to_vec()).unwrap();
+                self.0.send(text).unwrap();
+                panic!("the sink is broken");
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut sink = Panicking(sender);
+        sink.flush().unwrap();
+        let limited = context().with_timeout(Duration::from_secs(2));
+        let script = "sleep 300 >/dev/null 2>&1 & echo $!; trap '' TERM; exec sleep 300";
+        let run = std::panic::AssertUnwindSafe(|| {
+            Process {
+                program: OsStr::new("sh"),
+                args: &["-c".into(), script.into()],
+                directory: None,
+                variables: &[],
+                stdin: None,
+            }
+            .run(&limited, Output::Merged(&mut sink))
+        });
+        assert!(std::panic::catch_unwind(run).is_err());
+        assert!(gone(receiver.recv().unwrap().trim()));
     }
 }

@@ -20,9 +20,9 @@ Synchronize repositories and finish quiet changes with bounded agent assistance.
 - **Compare with Go:** build the Go binary from `go-legacy` with `go build -ldflags "-X main.version=<package version>" ./cmd/repo-person`, then run `REPO_PERSON_GO=<binary> cargo test --test parity`. Without the variable those tests do nothing.
 
 ## Setup & Environment
-- **Prerequisites:** Rust (see `rust-version` in `Cargo.toml`), `just`, Git; tests also use `perl` and `ps`.
+- **Prerequisites:** Rust (see `rust-version` in `Cargo.toml`), `just`, Git; tests also use `perl`, `ps` and, on Linux, a C compiler.
 - **Temporary Files:** Task-owned scratch uses `.tmp/` within the project root. Test fixtures own directories under the system temporary directory. Runtime maintenance state follows the configured XDG location.
-- **CI and Releases:** `.github/workflows/ci.yml` runs `just check` on Linux and macOS. `.github/workflows/release.yml` publishes on `v*` tags; dispatching it builds and packages without publishing.
+- **CI and Releases:** `.github/workflows/ci.yml` runs `just check` on Linux and macOS. `.github/workflows/release.yml` publishes on `v*` tags through `scripts/publish-release.sh`, and re-running it finishes an incomplete release; dispatching it builds and packages without publishing.
 
 ## Architecture
 - `src/cli.rs`: Clap tree, argument diagnostics, dispatch, exit status.
@@ -43,6 +43,7 @@ Synchronize repositories and finish quiet changes with bounded agent assistance.
 ## Safety contracts
 - Never force-push, stash, amend, or discard work. Leave dirty, staged, detached, and busy checkouts alone.
 - Run every child in its own process group. Cancellation sends SIGTERM to the group and SIGKILL one second later; the group is killed on every return, before its leader is reaped.
+- Start every thread that supervises a child before the child, and never with a spawn that panics.
 - Write `incomplete.json` before launching the agent, and remove it only after an attempt that was not forced to end. Write `blocked-head` for commits that fail validation.
 - Keep the final synchronization and the records of an attempt independent of cancellation, within their own time limits.
 - Keep lock paths and `flock` semantics, the state JSON, and the fingerprint encoding stable: other versions may run on the same machine, and a changed fingerprint discards failure cooldowns.

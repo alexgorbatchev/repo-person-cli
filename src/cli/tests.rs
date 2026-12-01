@@ -142,6 +142,57 @@ fn argument_errors_name_the_problem() {
 }
 
 #[test]
+fn the_last_value_of_a_boolean_flag_wins() {
+    let resolve = |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(OsString::from).collect();
+        let normalized = normalize(&args).args;
+        normalized
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect::<Vec<_>>()
+    };
+    for (args, want) in [
+        (&["run", "--all", "--all=false"][..], &["run"][..]),
+        (&["run", "--all=false", "--all"], &["run", "--all"]),
+        (&["run", "--all=0", "--all=1", "--all=f"], &["run"]),
+        (&["-v", "--version=false"], &[]),
+        (&["-vh", "--version=false"], &["-h"]),
+        (&["-hvCv", "--version=false", "--help=false"], &["-Cv"]),
+        (&["-hC", "-h", "--help=false", "run"], &["-C", "-h", "run"]),
+        (
+            &["-C", "--all", "run", "--all=false"],
+            &["-C", "--all", "run"],
+        ),
+        (&["--repo", "-v", "--version=false"], &["--repo", "-v"]),
+        (&["run", "--", "--all=false"], &["run", "--", "--all=false"]),
+    ] {
+        assert_eq!(resolve(args), want, "{args:?}");
+    }
+    let version = format!("{}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(invoke("0", &["--version=false", "-v"]).1, version);
+    assert_ne!(invoke("0", &["-v", "--version=false"]).1, version);
+    assert_eq!(invoke("0", &["--help", "--help=false", "-v"]).1, version);
+    let described = invoke("0", &["completion", "zsh"]).1;
+    let args = [
+        "completion",
+        "zsh",
+        "--no-descriptions",
+        "--no-descriptions=false",
+    ];
+    assert_eq!(invoke("0", &args).1, described);
+    // A flag that is turned off must still exist.
+    for (args, flag) in [
+        (["init", "--all=false"], "--all"),
+        (["init", "--version=0"], "--version"),
+    ] {
+        assert_eq!(
+            invoke("0", &args).2,
+            format!("[ERROR] unknown flag: {flag}\n")
+        );
+    }
+}
+
+#[test]
 fn other_parse_failures_keep_their_first_line() {
     let args = [OsString::from_vec(vec![0xff])];
     let (code, _, error) = run_in(Environment::default(), &args);

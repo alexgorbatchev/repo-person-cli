@@ -2,7 +2,7 @@
 use crate::{
     Context, Error, Result, args,
     config::{Config, hex},
-    describe_io, files,
+    files,
     git::{Changes, GIT_TIMEOUT, eligible, git_value, inspect_changes},
     join, merge,
     output::line,
@@ -137,7 +137,7 @@ impl<'a> Attempt<'a> {
         if !eligible || current.fingerprint != self.state.fingerprint {
             return Err(Error::Changed);
         }
-        let prompt = self.prompt()?;
+        let prompt = self.prompt(context)?;
         files::write(&self.run_directory.join("prompt.md"), &prompt)?;
         // The run's directory identifies the attempt when its notice cannot be shown.
         let _ = line(output, &format!("Codex sweep {}", self.run_id));
@@ -160,10 +160,9 @@ impl<'a> Attempt<'a> {
         }
     }
 
-    fn prompt(&self) -> Result<Vec<u8>> {
+    fn prompt(&self, context: &Context) -> Result<Vec<u8>> {
         let mut prompt = self.config.prompt()?;
-        let binary =
-            std::env::current_exe().map_err(|error| Error::message(describe_io(&error)))?;
+        let binary = context.environment().executable()?;
         let repo = &self.config.repo;
         let seconds = self.timeout.as_secs_f64();
         // Whole seconds are written as integers.
