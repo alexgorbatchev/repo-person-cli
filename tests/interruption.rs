@@ -250,8 +250,14 @@ fn inherited_blocked_signals_still_interrupt() {
     wait_for("the command to start", || started.exists());
     let interrupted = Instant::now();
     signal(&child, "TERM");
+    while child.try_wait().unwrap().is_none() {
+        if interrupted.elapsed() > Duration::from_secs(60) {
+            signal(&child, "KILL");
+            panic!("the signal was not delivered");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(child.wait().unwrap().code(), Some(1));
-    assert!(interrupted.elapsed() < Duration::from_secs(60));
 }
 
 #[test]

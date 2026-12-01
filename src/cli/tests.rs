@@ -182,8 +182,8 @@ fn the_last_value_of_a_boolean_flag_wins() {
     assert_eq!(invoke("0", &args).1, described);
     // A flag that is turned off must still exist.
     for (args, flag) in [
-        (["init", "--all=false"], "--all"),
-        (["init", "--version=0"], "--version"),
+        (["status", "--all=false"], "--all"),
+        (["status", "--version=0"], "--version"),
     ] {
         assert_eq!(
             invoke("0", &args).2,

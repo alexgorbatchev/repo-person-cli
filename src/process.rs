@@ -708,7 +708,7 @@ mod tests {
         let mut sink = Panicking(sender);
         sink.flush().unwrap();
         let limited = context().with_timeout(Duration::from_secs(2));
-        let script = "sleep 300 >/dev/null 2>&1 & echo $!; trap '' TERM; exec sleep 300";
+        let script = "(trap '' TERM; exec sleep 300) >/dev/null 2>&1 & echo $!; exec sleep 300";
         let run = std::panic::AssertUnwindSafe(|| {
             Process {
                 program: OsStr::new("sh"),
