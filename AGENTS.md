@@ -60,5 +60,5 @@ Synchronize repositories and finish quiet changes with bounded agent assistance.
 
 ## Boundaries
 - **Always:** Maintain at least 90% line and function coverage.
-- **Always:** Run `just check` before committing changes.
+- Select checks by affected inputs under the `programming` skill. Run the aggregate `just check` when its full scope applies or an existing protected gate requires it.
 - **Never:** Commit compiled binaries (e.g. `bin/repo-person`) to git.
